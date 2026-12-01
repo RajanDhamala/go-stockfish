@@ -3,10 +3,11 @@ package stockfish
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,20 +15,22 @@ import (
 	"time"
 )
 
+const stopTimeout = 500 * time.Millisecond
+
 type Engine struct {
-	cfg validatedConfig
+	cfg     validatedConfig
+	info    EngineInfo
+	multiPV int
 
 	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	stdin  *os.File
+	stdout *os.File
 
-	lines     chan string
-	readErr   chan error
-	waitDone  chan struct{}
-	waitErrMu sync.RWMutex
-	waitErr   error
-
-	stopCh chan struct{}
+	lines    chan string
+	readErr  error // Published by closing lines.
+	waitDone chan struct{}
+	waitErr  error // Published by closing waitDone.
+	stopCh   chan struct{}
 
 	mu        sync.Mutex
 	closeOnce sync.Once
@@ -37,17 +40,27 @@ type Engine struct {
 func newEngine(ctx context.Context, cfg validatedConfig) (*Engine, error) {
 	cmd := exec.Command(cfg.binaryPath)
 
-	stdin, err := cmd.StdinPipe()
+	reader, stdin, err := os.Pipe()
 	if err != nil {
 		return nil, &OpError{Op: "stdin pipe", Err: err}
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Own the read end so cmd.Wait cannot close it before the final output is read.
+	stdout, writer, err := os.Pipe()
 	if err != nil {
+		_ = reader.Close()
+		_ = stdin.Close()
 		return nil, &OpError{Op: "stdout pipe", Err: err}
 	}
+	cmd.Stdin = reader
+	cmd.Stdout = writer
 	cmd.Stderr = io.Discard
 
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	_ = reader.Close()
+	_ = writer.Close()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return nil, &OpError{Op: "start process", Err: err}
 	}
 
@@ -57,7 +70,6 @@ func newEngine(ctx context.Context, cfg validatedConfig) (*Engine, error) {
 		stdin:    stdin,
 		stdout:   stdout,
 		lines:    make(chan string, 1024),
-		readErr:  make(chan error, 1),
 		waitDone: make(chan struct{}),
 		stopCh:   make(chan struct{}),
 	}
@@ -65,181 +77,207 @@ func newEngine(ctx context.Context, cfg validatedConfig) (*Engine, error) {
 
 	go engine.readLoop()
 	go func() {
-		err := cmd.Wait()
-		engine.alive.Store(false)
-		if err != nil {
-			engine.setWaitErr(&OpError{Op: "wait process", Err: err})
+		if err := cmd.Wait(); err != nil {
+			engine.waitErr = &OpError{Op: "wait process", Err: err}
 		}
+		engine.alive.Store(false)
 		close(engine.waitDone)
 	}()
 
 	if err := engine.bootstrap(ctx); err != nil {
-		_ = engine.Close(context.Background())
+		if ctx.Err() != nil {
+			engine.invalidate()
+		}
+		_ = closeEngine(engine, cfg.shutdownTimeout)
 		return nil, err
 	}
 	return engine, nil
 }
 
 func (e *Engine) bootstrap(ctx context.Context) error {
-	if err := e.send("uci"); err != nil {
+	if err := e.send(ctx, "uci"); err != nil {
 		return err
-	}
-	if err := e.waitFor(ctx, func(line string) bool { return line == "uciok" }); err != nil {
-		return &OpError{Op: "wait uciok", Err: err}
 	}
 
-	if err := e.send(fmt.Sprintf("setoption name Threads value %d", e.cfg.perEngineThreads)); err != nil {
+	e.info.Options = make(map[string]UCIOption)
+	for {
+		line, err := e.receive(ctx)
+		if err != nil {
+			return err
+		}
+		if line == "uciok" {
+			break
+		}
+		if name, ok := strings.CutPrefix(line, "id name "); ok {
+			e.info.Name = name
+		} else if author, ok := strings.CutPrefix(line, "id author "); ok {
+			e.info.Author = author
+		} else if name, option, ok := parseOption(line); ok {
+			e.info.Options[name] = option
+		}
+	}
+
+	if err := e.setSpinOption(ctx, "Threads", e.cfg.perEngineThreads, 1); err != nil {
 		return err
 	}
-	if err := e.send(fmt.Sprintf("setoption name Hash value %d", e.cfg.perEngineHashMB)); err != nil {
+	if err := e.setSpinOption(ctx, "Hash", e.cfg.perEngineHashMB, defaultHashMB); err != nil {
 		return err
 	}
-	if err := e.send("setoption name Ponder value false"); err != nil {
+	if err := e.setSpinOption(ctx, "MultiPV", 1, 1); err != nil {
 		return err
 	}
-	if err := e.send("setoption name MultiPV value 1"); err != nil {
+	if name, option := e.info.option("Ponder"); option.Type == "check" {
+		if err := e.send(ctx, "setoption name "+name+" value false"); err != nil {
+			return err
+		}
+	}
+	if name, option := e.info.option("UCI_ShowWDL"); option.Type == "check" {
+		if err := e.send(ctx, "setoption name "+name+" value "+strconv.FormatBool(e.cfg.showWDL)); err != nil {
+			return err
+		}
+	}
+
+	e.multiPV = 1
+
+	return e.ready(ctx)
+}
+
+func (e *Engine) setSpinOption(ctx context.Context, name string, value, fallback int) error {
+	advertised, option := e.info.option(name)
+	if option.Type != "spin" {
+		if value == fallback {
+			return nil
+		}
+		return &OpError{Op: "set option", Err: fmt.Errorf("engine does not advertise %q", name)}
+	}
+	if value < option.Min || value > option.Max {
+		return &OpError{Op: "set option", Err: fmt.Errorf("%s value %d is outside engine range [%d, %d]", name, value, option.Min, option.Max)}
+	}
+	return e.send(ctx, "setoption name "+advertised+" value "+strconv.Itoa(value))
+}
+
+func (e *Engine) ready(ctx context.Context) error {
+	if err := e.send(ctx, "isready"); err != nil {
 		return err
 	}
-	if err := e.send("isready"); err != nil {
-		return err
+	for {
+		line, err := e.receive(ctx)
+		if err != nil {
+			return &OpError{Op: "wait readyok", Err: err}
+		}
+		if line == "readyok" {
+			return nil
+		}
 	}
-	if err := e.waitFor(ctx, func(line string) bool { return line == "readyok" }); err != nil {
-		return &OpError{Op: "wait readyok", Err: err}
-	}
-	return nil
 }
 
 func (e *Engine) Evaluate(ctx context.Context, request EvalRequest) (EvalResult, error) {
+	prepared, err := prepareSearch(request, e.cfg)
+	if err != nil {
+		return EvalResult{WorkerID: -1}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.cfg.jobTimeout)
+	defer cancel()
+	return e.evaluate(ctx, prepared)
+}
+
+func (e *Engine) evaluate(ctx context.Context, request searchRequest) (EvalResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if !e.alive.Load() {
-		return EvalResult{}, ErrEngineStopped
-	}
-
-	fen, err := normalizeFEN(request.FEN)
-	if err != nil {
-		return EvalResult{}, err
-	}
-
-	multiPV := request.MultiPV
-	if multiPV <= 0 {
-		multiPV = 1
-	}
-	if multiPV > e.cfg.maxMultiPV {
-		return EvalResult{}, fmt.Errorf("multipv %d exceeds configured max %d", multiPV, e.cfg.maxMultiPV)
-	}
-	if err := e.send("setoption name MultiPV value " + strconv.Itoa(multiPV)); err != nil {
-		return EvalResult{}, err
-	}
-	if err := e.send("isready"); err != nil {
-		return EvalResult{}, err
-	}
-	if err := e.waitFor(ctx, func(line string) bool { return line == "readyok" }); err != nil {
-		return EvalResult{}, &OpError{Op: "wait readyok", Err: err}
-	}
-
-	if err := e.send("position fen " + fen); err != nil {
-		return EvalResult{}, err
-	}
-
-	moveTime := request.MoveTime
-	if moveTime <= 0 {
-		moveTime = e.cfg.jobTimeout
-	}
-	moveMillis := int(moveTime.Milliseconds())
-	if moveMillis < 1 {
-		moveMillis = 1
-	}
-
-	if request.Depth > 0 {
-		if err := e.send("go depth " + strconv.Itoa(request.Depth) + " movetime " + strconv.Itoa(moveMillis)); err != nil {
-			return EvalResult{}, err
+	output := searchOutput{result: EvalResult{SideToMove: request.side, WorkerID: -1}}
+	err := e.startSearch(ctx, request)
+	if err == nil {
+		err = e.collectSearch(ctx, &output)
+		if err != nil && ctx.Err() != nil {
+			// bestmove is the end-of-search marker, including after stop.
+			if stopErr := e.stopSearch(&output); stopErr != nil {
+				e.invalidate()
+			}
+			err = ctx.Err()
 		}
-	} else {
-		if err := e.send("go movetime " + strconv.Itoa(moveMillis)); err != nil {
-			return EvalResult{}, err
+	}
+	output.result.Interrupted = err != nil && (ctx.Err() != nil ||
+		(!e.Alive() && !errors.Is(err, ErrInvalidPosition)))
+	return output.finish(), err
+}
+
+func (e *Engine) startSearch(ctx context.Context, request searchRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !e.Alive() {
+		return ErrEngineStopped
+	}
+
+	changed := request.multiPV != e.multiPV
+	if changed {
+		if err := e.setSpinOption(ctx, "MultiPV", request.multiPV, 1); err != nil {
+			return err
+		}
+		e.multiPV = request.multiPV
+	}
+	if request.hash == ResetGame {
+		if err := e.send(ctx, "ucinewgame"); err != nil {
+			return err
+		}
+	}
+	if changed || request.hash == ResetGame {
+		if err := e.ready(ctx); err != nil {
+			// A late readyok could acknowledge a command from a later job.
+			e.invalidate()
+			return err
 		}
 	}
 
-	result := EvalResult{}
-	linesByPV := make(map[int]EvalLine, multiPV)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return e.send(ctx, request.position+"\n"+request.goCommand)
+}
+
+func (e *Engine) collectSearch(ctx context.Context, output *searchOutput) error {
 	for {
-		select {
-		case <-ctx.Done():
-			if stopErr := e.send("stop"); stopErr != nil {
-				e.alive.Store(false)
-				return EvalResult{}, stopErr
+		line, err := e.receive(ctx)
+		if err != nil {
+			return err
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "info":
+			if diagnostic, ok := strings.CutPrefix(line, "info string CRITICAL ERROR: "); ok {
+				e.invalidate()
+				if strings.HasPrefix(diagnostic, "Command `position ") {
+					return &OpError{Op: "set position", Err: fmt.Errorf("%w: %s", ErrInvalidPosition, diagnostic)}
+				}
+				return &OpError{Op: "search", Err: errors.New(diagnostic)}
 			}
-			drainCtx, drainCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			drainErr := e.waitFor(drainCtx, func(line string) bool {
-				return strings.HasPrefix(line, "bestmove ")
-			})
-			drainCancel()
-			if drainErr != nil {
-				e.alive.Store(false)
-			}
-			return EvalResult{}, ctx.Err()
-		case err := <-e.readErr:
-			e.alive.Store(false)
-			if err == nil {
-				return EvalResult{}, ErrEngineStopped
-			}
-			return EvalResult{}, err
-		case <-e.waitDone:
-			e.alive.Store(false)
-			waitErr := e.getWaitErr()
-			if waitErr == nil {
-				return EvalResult{}, ErrEngineStopped
-			}
-			return EvalResult{}, waitErr
-		case line, ok := <-e.lines:
+			output.update(parseInfoLine(fields))
+		case "bestmove":
+			bestMove, ponder, ok := parseBestMoveLine(fields)
 			if !ok {
-				e.alive.Store(false)
-				return EvalResult{}, ErrEngineStopped
+				e.invalidate()
+				return &OpError{Op: "parse bestmove", Err: fmt.Errorf("invalid line: %s", line)}
 			}
-
-			if update, matched := parseInfoLine(line); matched {
-				lineID := 1
-				if update.MultiPV != nil && *update.MultiPV > 0 {
-					lineID = *update.MultiPV
-				}
-				if lineID > multiPV {
-					continue
-				}
-				current := linesByPV[lineID]
-				current.MultiPV = lineID
-				if update.Depth != nil {
-					current.Depth = *update.Depth
-				}
-				if update.ScoreCP != nil {
-					current.ScoreCP = update.ScoreCP
-					current.Mate = nil
-				}
-				if update.Mate != nil {
-					current.Mate = update.Mate
-					current.ScoreCP = nil
-				}
-				if len(update.PV) > 0 {
-					current.PV = append([]string(nil), update.PV...)
-				}
-				linesByPV[lineID] = current
-				continue
-			}
-
-			if strings.HasPrefix(line, "bestmove ") {
-				bestMove, ponder, ok := parseBestMoveLine(line)
-				if !ok {
-					return EvalResult{}, &OpError{Op: "parse bestmove", Err: fmt.Errorf("invalid line: %s", line)}
-				}
-				result.BestMove = bestMove
-				result.Ponder = ponder
-				result.Lines = sortedEvalLines(linesByPV)
-				populatePrimaryResult(&result)
-				return result, nil
-			}
+			output.result.BestMove, output.result.Ponder = bestMove, ponder
+			return nil
 		}
 	}
+}
+
+func (e *Engine) stopSearch(output *searchOutput) error {
+	drainCtx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	defer cancel()
+	if err := e.send(drainCtx, "stop"); err != nil {
+		return err
+	}
+	return e.collectSearch(drainCtx, output)
 }
 
 func (e *Engine) Alive() bool {
@@ -253,15 +291,13 @@ func (e *Engine) Close(ctx context.Context) error {
 
 	var closeErr error
 	e.closeOnce.Do(func() {
-		_ = e.send("quit")
+		_ = e.send(ctx, "quit")
 		close(e.stopCh)
 
 		select {
 		case <-ctx.Done():
-			if e.cmd.Process != nil {
-				if killErr := e.cmd.Process.Kill(); killErr != nil {
-					closeErr = &OpError{Op: "kill process", Err: killErr}
-				}
+			if err := e.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				closeErr = &OpError{Op: "kill process", Err: err}
 			}
 			<-e.waitDone
 		case <-e.waitDone:
@@ -274,109 +310,81 @@ func (e *Engine) Close(ctx context.Context) error {
 	return closeErr
 }
 
-func (e *Engine) send(command string) error {
-	if !e.alive.Load() {
+func (e *Engine) invalidate() {
+	e.alive.Store(false)
+	_ = e.cmd.Process.Kill()
+}
+
+func (e *Engine) send(ctx context.Context, command string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !e.Alive() {
 		return ErrEngineStopped
 	}
+	// A stalled engine can block writes to the pipe.
+	deadline, _ := ctx.Deadline()
+	_ = e.stdin.SetWriteDeadline(deadline)
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = e.stdin.SetWriteDeadline(time.Now())
+		close(done)
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
 	if _, err := io.WriteString(e.stdin, command+"\n"); err != nil {
-		e.alive.Store(false)
+		e.invalidate()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return &OpError{Op: "write command", Err: err}
 	}
 	return nil
 }
 
-func (e *Engine) waitFor(ctx context.Context, match func(string) bool) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-e.readErr:
-			if err == nil {
-				return ErrEngineStopped
-			}
-			return err
-		case <-e.waitDone:
-			waitErr := e.getWaitErr()
-			if waitErr == nil {
-				return ErrEngineStopped
-			}
-			return waitErr
-		case line, ok := <-e.lines:
-			if !ok {
-				return ErrEngineStopped
-			}
-			if match(line) {
-				return nil
-			}
+func (e *Engine) receive(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case line, ok := <-e.lines:
+		if ok {
+			return line, nil
 		}
+		e.alive.Store(false)
+		if e.readErr != nil {
+			e.invalidate()
+			return "", e.readErr
+		}
+		select {
+		case <-e.waitDone:
+			if e.waitErr != nil {
+				return "", e.waitErr
+			}
+		default:
+		}
+		return "", ErrEngineStopped
 	}
 }
 
 func (e *Engine) readLoop() {
+	defer close(e.lines)
 	scanner := bufio.NewScanner(e.stdout)
-	buffer := make([]byte, 0, 64*1024)
-	scanner.Buffer(buffer, 1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
 		select {
 		case <-e.stopCh:
-			close(e.lines)
 			return
-		case e.lines <- line:
+		case e.lines <- strings.TrimSpace(scanner.Text()):
 		}
 	}
-
 	if err := scanner.Err(); err != nil {
-		select {
-		case e.readErr <- &OpError{Op: "read output", Err: err}:
-		default:
-		}
-	} else {
-		select {
-		case e.readErr <- nil:
-		default:
-		}
+		e.readErr = &OpError{Op: "read output", Err: err}
 	}
-	close(e.lines)
-}
-
-func (e *Engine) setWaitErr(err error) {
-	e.waitErrMu.Lock()
-	defer e.waitErrMu.Unlock()
-	e.waitErr = err
-}
-
-func (e *Engine) getWaitErr() error {
-	e.waitErrMu.RLock()
-	defer e.waitErrMu.RUnlock()
-	return e.waitErr
-}
-
-func sortedEvalLines(linesByPV map[int]EvalLine) []EvalLine {
-	lines := make([]EvalLine, 0, len(linesByPV))
-	for _, line := range linesByPV {
-		lines = append(lines, line)
-	}
-	sort.Slice(lines, func(i, j int) bool {
-		return lines[i].MultiPV < lines[j].MultiPV
-	})
-	return lines
-}
-
-func populatePrimaryResult(result *EvalResult) {
-	if len(result.Lines) == 0 {
-		return
-	}
-	primary := result.Lines[0]
-	for i := range result.Lines {
-		if result.Lines[i].MultiPV == 1 {
-			primary = result.Lines[i]
-			break
-		}
-	}
-	result.Depth = primary.Depth
-	result.ScoreCP = primary.ScoreCP
-	result.Mate = primary.Mate
-	result.PV = append([]string(nil), primary.PV...)
 }

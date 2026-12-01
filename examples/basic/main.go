@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"time"
@@ -10,7 +11,11 @@ import (
 )
 
 func main() {
+	binaryPath := flag.String("binary", "", "Stockfish executable (defaults to stockfish in PATH)")
+	flag.Parse()
+
 	client, err := stockfish.New(context.Background(), stockfish.Config{
+		BinaryPath:       *binaryPath,
 		PoolSize:         1,
 		QueueSize:        8,
 		PerEngineThreads: 1,
@@ -34,8 +39,8 @@ func main() {
 	result, err := client.Evaluate(reqCtx, stockfish.EvalRequest{
 		FEN:      "r1bq1bkr/ppp3pp/2n5/3np3/2B5/5Q2/PPPP1PPP/RNB1K2R w KQ - 2 8",
 		MoveTime: 300 * time.Millisecond,
-		// Depth:   16,
-		MultiPV: 5,
+		Depth:    16,
+		MultiPV:  5,
 	})
 	if err != nil {
 		log.Fatalf("evaluate position: %v", err)

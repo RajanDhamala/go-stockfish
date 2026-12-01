@@ -1,77 +1,50 @@
 # go-stockfish
 
-Production-oriented Go package for communicating with Stockfish using persistent pooled engine workers.
+A Go library for analyzing chess positions with a pool of persistent Stockfish processes.
 
-## Usage
+## Quick start
 
-```go
-client, err := stockfish.New(context.Background(), stockfish.Config{
-    PoolSize:         2,
-    QueueSize:        16,
-    PerEngineThreads: 1,
-    TotalHashMB:      128,
-    MaxMultiPV:       5,
-})
-if err != nil { /* handle */ }
-defer client.Close(context.Background())
+Run the example with your Stockfish executable.
 
-result, err := client.Evaluate(context.Background(), stockfish.EvalRequest{
-    FEN:      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-    MoveTime: 300 * time.Millisecond,
-    // Depth:   16, // optional: depth search with movetime fallback
-    MultiPV:  3,
-})
-if err != nil { /* handle */ }
-
-fmt.Println(result.BestMove) // top line (MultiPV=1)
-for _, line := range result.Lines {
-    fmt.Printf("line=%d depth=%d pv=%v cp=%v mate=%v\n", line.MultiPV, line.Depth, line.PV, line.ScoreCP, line.Mate)
-}
+```sh
+go run ./examples/basic -binary "$HOME/stockfish-optimized/stockfish/stockfish-linux-x86-64-universal"
 ```
 
-## Security and reliability hardening
+Set `Config.BinaryPath` to select an executable in Go. An empty path looks up `stockfish` in `PATH`. Open a client with `stockfish.New` and call `Close` when finished.
 
-- FEN input is normalized and validated as single-line data to prevent command-injection via newline-separated UCI commands.
-- `MaxMultiPV` bounds per-request line count (`EvalRequest.MultiPV`) to prevent resource abuse.
-- Depth-based requests use `go depth <N> movetime <ms>` so they still have a time fallback (`MoveTime` or `JobTimeout`, default 10s).
-- Engine process wait state is synchronized to avoid races in concurrent shutdown/error paths.
+```go
+result, err := client.Evaluate(ctx, stockfish.EvalRequest{
+    FEN:   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    Depth: 16,
+})
+```
 
-## Architecture
+## Search options
 
-1. `Client` owns a bounded job queue and a pool of long-lived `Engine` workers.
-2. Each worker keeps one Stockfish subprocess alive and evaluates jobs sequentially over UCI.
-3. `Evaluate` enqueues requests with context deadlines; workers send UCI commands and parse `info`/`bestmove` output.
-4. `EvalResult` exposes both the primary line (`PV`, `ScoreCP`/`Mate`) and full multi-line analysis (`Lines`).
-5. On engine failure, workers restart engines with bounded retries (`MaxRestarts`) and continue serving queued requests.
+- Use `Depth` for search depth, `MoveTime` for engine time, or `Nodes` for a node budget. You can combine them and Stockfish stops at the first limit it reaches. Node counts can overshoot the target.
+- `JobTimeout` defaults to 10 seconds and includes queue time for single requests. When both `MoveTime` and `Nodes` are omitted, the engine gets a time limit slightly below `JobTimeout`. A caller deadline or job timeout can return partial results with `Interrupted` set.
+- Supply a valid `FEN`. The library sends it as supplied and leaves chess legality to Stockfish. Use `SearchMoves` to restrict the candidate moves Stockfish searches.
+- Scores and optional WDL are from `SideToMove` at the search root. `Lines` can contain a partial MultiPV report. Enable WDL with `Config.ShowWDL` and discover engine options with `client.EngineInfo()`.
+- `PoolSize` controls concurrent searches. When the queue fills, `Evaluate` returns `ErrQueueFull`. Workers reuse their own hash by default. Use `stockfish.ResetGame` for fresh search state.
 
-## Concurrency
+## Worker routing and batches
 
-`New` starts `PoolSize` persistent Stockfish processes; it does not spawn a new
-process for each request. Concurrent calls to `Evaluate` are distributed across
-the workers, with at most `PoolSize` positions analyzed at once and `QueueSize`
-additional requests waiting.
+Worker IDs run from `0` through `PoolSize-1`. `EvaluateOn(ctx, id, request)` prefers that worker and can fall back to another idle worker. `EvalResult.WorkerID` tells you which worker ran the search.
 
-Enqueueing is non-blocking, so a saturated client returns `ErrQueueFull` rather
-than waiting for capacity. For large batches, use bounded caller concurrency
-near `PoolSize` and treat the queue as a short burst buffer. CPU usage is roughly
-`PoolSize * PerEngineThreads`, while hash memory remains fixed by the configured
-per-engine or total hash limit.
+```go
+preferred := 0
+results, err := client.EvaluateBatch(ctx, requests, stockfish.BatchOptions{
+    SameWorker:      true,
+    PreferredWorker: &preferred,
+})
+```
 
-## Configuration defaults
+`SameWorker: true` runs the entire batch sequentially on one worker, which can reuse its hash across nearby positions. With `SameWorker: false`, available workers can process positions concurrently. `PreferredWorker` is optional. Results follow input order and each has its own `Err`. A batch uses one queue slot. The caller context covers the whole batch, and `JobTimeout` applies to each search once assigned.
 
-| Option | Default | Purpose |
-| --- | --- | --- |
-| `PoolSize` | `1` | Number of persistent Stockfish processes and concurrent analyses. |
-| `QueueSize` | `PoolSize * 4` | Number of requests that may wait behind active workers. |
-| `PerEngineThreads` | `1` | Stockfish search threads assigned to each engine process. |
-| `PerEngineHashMB` | `16` MB | Hash memory per engine when `TotalHashMB` is not set. |
-| `TotalHashMB` | unset | Total hash target divided across the engine pool when positive. |
-| `MaxMultiPV` | `5` | Maximum accepted `MultiPV` value per request. |
-| `JobTimeout` | `10s` | Maximum lifetime of an evaluation, including queue time. |
-| `StartTimeout` | `5s` | Time allowed for an engine to complete UCI startup. |
-| `ShutdownTimeout` | `5s` | Time allowed for an engine to stop cleanly. |
-| `MaxRestarts` | `1` | Bounded engine restart retry setting after a failure. |
-| `AllowUnsafeCPUOvercommit` | `false` | Allows configured engine threads to exceed the detected CPU count. |
+## Tests
 
-Call `Close` when the client is no longer needed. Closing cancels the client,
-stops its workers, and shuts down all persistent Stockfish processes.
+```sh
+STOCKFISH_TEST_BINARY="$HOME/stockfish-optimized/stockfish/stockfish-linux-x86-64-universal" go test ./...
+```
+
+Without `STOCKFISH_TEST_BINARY`, integration tests use `stockfish` from `PATH` when available.
