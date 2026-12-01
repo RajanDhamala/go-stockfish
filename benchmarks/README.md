@@ -4,7 +4,15 @@ We measured whether interleaving three games on a worker reduces the benefit of 
 
 ## Setup
 
-Nine completed games yielded 303 FENs per run after the first eight full moves were skipped. Each configuration ran three times at depths 14 and 18. Each run used three persistent Stockfish 19 AVX-VNNI processes pinned to the same three logical CPUs, with one thread and 32 MB of hash per process. MultiPV was 1. Engine state reset before each run, and each process kept its hash throughout the run.
+| Environment | Details |
+| --- | --- |
+| CPU | Intel Core i5-1235U, 10 cores and 12 logical CPUs |
+| CPU affinity | Logical CPUs 0, 2, and 4 |
+| RAM | 7.48 GiB visible to Linux |
+| OS | Linux Mint 22.1, kernel 6.8.0-147-generic, x86-64 |
+| Stockfish | 19, `x86-64-avxvnni` build compiled with g++ 15.2.0 |
+
+Nine completed games yielded 303 FENs per run after the first eight full moves were skipped. Each configuration ran three times at depths 14 and 18. Each run used three persistent Stockfish processes with one thread and 32 MB of hash per process. MultiPV was 1. Engine state reset before each run, and each process kept its hash throughout the run.
 
 - **Shared queue** interleaves positions across all nine games and lets any available worker take the next position.
 - **Mixed affinity** assigns three games to each worker and rotates among those games after each position.
